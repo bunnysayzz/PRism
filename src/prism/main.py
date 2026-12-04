@@ -29,7 +29,7 @@ from typing import Any
 
 import httpx
 import structlog
-from fastapi import FastAPI, Header, Request, Response
+from fastapi import BackgroundTasks, FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from prism.config import Settings, get_settings
@@ -40,6 +40,7 @@ from prism.github.webhooks import (
     EVENT_HEADER,
     SIGNATURE_HEADER,
     FixCommand,
+    ReviewJob,
     parse_command_event,
     parse_event,
     verify_signature,
@@ -348,25 +349,31 @@ def _bump_webhook_stat(key: str) -> None:
 #: NOT here. An auth failure (wrong private key, wrong App ID, suspended app)
 #: used to return 200, so GitHub marked the delivery successful and the
 #: review was silently lost forever with no trace anywhere. A 401/403 now
-#: returns 500 so it shows up as a failed delivery in GitHub's Recent
-#: Deliveries and gets redelivered. Retrying a bad key is harmless, and
-#: hiding it cost us every review on every PR.
+#: surfaces as a failure (failed counter + error log) instead of being
+#: absorbed. Retrying a bad key is harmless, and hiding it cost us every
+#: review on every PR.
 _PERMANENT_GITHUB_STATUSES = frozenset({404, 422})
 
-#: Vercel's maxDuration is 60s; cap the inline review so the timeout lands on
-#: our side as asyncio.TimeoutError (-> 500 -> GitHub redelivers) instead of
-#: the function being killed mid-flight.
+#: Vercel's maxDuration is 60s; cap the background review so the timeout
+#: lands on our side as asyncio.TimeoutError (failed counter + error log)
+#: instead of the function being killed mid-flight. The cap is about
+#: finishing the review, not about the delivery: GitHub gives a delivery
+#: 10 seconds for a 2xx and never retries a failed one, so no timeout
+#: value here can make GitHub wait longer.
 INLINE_REVIEW_TIMEOUT_S = 50.0
 
 
 def _webhook_error_status(exc: Exception) -> int:
-    """Map an inline-review failure to the webhook HTTP status.
+    """Map a review failure to a marker status.
 
-    500 -> GitHub redelivers (transient: backend failures, rate limits, 5xx,
-    transport errors, timeouts, GitHub auth failures (401/403: a wrong key or
-    suspended app must show up as a failed delivery, never be absorbed),
-    and anything unclassified). 200 -> absorbed (permanent GitHub errors
-    like 404/422 that a retry can't fix, e.g. the PR was deleted).
+    500 -> transient/unknown failure (backend failures, rate limits, 5xx,
+    transport errors, timeouts, GitHub auth failures (401/403: a wrong key
+    or suspended app must show up, never be absorbed), and anything
+    unclassified). It only makes the failure visible in GitHub's Recent
+    Deliveries and in /webhooks/stats: GitHub does NOT automatically
+    redeliver a failed delivery, so a 500 is a marker, not a retry.
+    200 -> absorbed (permanent GitHub errors like 404/422 that a retry
+    can't fix, e.g. the PR was deleted).
     A wasted retry is safer than a lost review: dedup makes retries idempotent.
     """
     if isinstance(exc, asyncio.TimeoutError):
@@ -385,9 +392,10 @@ def _webhook_error_status(exc: Exception) -> int:
 async def _handle_fix_command_request(settings: Settings, cmd: FixCommand) -> JSONResponse:
     """Run an `@prism fix` command inline and classify the outcome.
 
-    Same contract as the inline review path: transient/unknown failures ->
-    500 so GitHub redelivers; permanent ones -> 200 with the failure as JSON.
-    Error bodies never include secrets: type + short message only.
+    Same contract as the review path: transient/unknown failures -> 500
+    so the failure shows up in GitHub's Recent Deliveries (GitHub does
+    not redeliver automatically); permanent ones -> 200 with the failure
+    as JSON. Error bodies never include secrets: type + short message only.
     """
     log.info(
         "webhook_fix_command",
@@ -421,6 +429,47 @@ async def _handle_fix_command_request(settings: Settings, cmd: FixCommand) -> JS
             status_code=status_code,
         )
     return JSONResponse({"status": "fix_command", "result": result})
+
+
+async def _run_review_background(job: ReviewJob) -> None:
+    """Run one review after the webhook response has been sent.
+
+    Same 50s budget as the old inline path, plus a deadline the engine uses
+    to skip optional model calls (PR summary, verifier second passes) when
+    time runs short, so a slow review still posts partial results instead
+    of dying with nothing. Failures are logged and counted here, not in the
+    response: the delivery already got its 200, and GitHub does not
+    redeliver failed deliveries automatically, so there is no response
+    left to classify them into. Error logs never include secrets: type +
+    short message only.
+    """
+    deadline = time.monotonic() + INLINE_REVIEW_TIMEOUT_S
+    try:
+        await asyncio.wait_for(
+            review_pr(
+                {},
+                job.installation_id,
+                job.owner,
+                job.repo,
+                job.pr_number,
+                deadline=deadline,
+            ),
+            timeout=INLINE_REVIEW_TIMEOUT_S,
+        )
+    except Exception as exc:  # noqa: BLE001 - background task must classify, never crash
+        status_code = _webhook_error_status(exc)
+        if status_code == 500:
+            _bump_webhook_stat("failed")
+        log.error(
+            "inline_review_failed",
+            repo=f"{job.owner}/{job.repo}",
+            pr=job.pr_number,
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+            http_status=status_code,
+        )
+        return
+    _bump_webhook_stat("reviewed")
 
 
 # ---------------------------------------------------------------------------
@@ -502,6 +551,7 @@ def create_app() -> FastAPI:
     async def github_webhook(
         request: Request,
         response: Response,
+        background: BackgroundTasks,
         x_hub_signature_256: str | None = Header(default=None),
         x_github_event: str | None = Header(default=None),
     ) -> JSONResponse:
@@ -567,41 +617,19 @@ def create_app() -> FastAPI:
             await _enqueue_redis(settings.redis_url, job)
             _bump_webhook_stat("enqueued")
             return JSONResponse({"status": "enqueued"})
-        # No Redis (e.g. Vercel serverless): await the review inline.
-        # Starlette BackgroundTasks are not reliable on serverless - the
-        # function can be frozen/suspended after the response is sent,
-        # silently killing the review. Awaiting keeps it in the request
-        # lifecycle; on timeout/failure GitHub redelivers the webhook.
-        log.info("inline_mode_awaiting_review")
-        try:
-            result = await asyncio.wait_for(
-                review_pr({}, job.installation_id, job.owner, job.repo, job.pr_number),
-                timeout=INLINE_REVIEW_TIMEOUT_S,
-            )
-        except Exception as exc:  # noqa: BLE001 - webhook must classify, never crash
-            # Classify the failure: transient (or unknown) -> 500 so GitHub
-            # redelivers; permanent -> 200 with the failure as JSON.
-            # Error bodies never include secrets: type + short message only.
-            status_code = _webhook_error_status(exc)
-            _bump_webhook_stat("failed")
-            log.error(
-                "inline_review_failed",
-                repo=f"{job.owner}/{job.repo}",
-                pr=job.pr_number,
-                error_type=type(exc).__name__,
-                error=str(exc)[:200],
-                http_status=status_code,
-            )
-            return JSONResponse(
-                {
-                    "status": "error",
-                    "error_type": type(exc).__name__,
-                    "error": str(exc)[:200],
-                },
-                status_code=status_code,
-            )
-        _bump_webhook_stat("reviewed")
-        return JSONResponse({"status": "reviewed", "result": result})
+        # No Redis (e.g. Vercel serverless): acknowledge first, review in
+        # the background. GitHub gives a delivery 10 seconds for a 2xx and
+        # never retries a failed one, so awaiting the whole LLM review
+        # inline marked every opened/synchronize delivery failed even when
+        # the review itself would have finished, and a review that ran past
+        # the 50s cap died with no review posted at all. Starlette
+        # BackgroundTasks run after the response bytes are sent but before
+        # the ASGI app returns, so the invocation stays alive until the
+        # task finishes or Vercel's maxDuration (60s) hits. The durable
+        # path for reviews that must survive a cold start or a redeploy is
+        # still Redis + arq.
+        background.add_task(_run_review_background, job)
+        return JSONResponse({"status": "accepted", "pr": job.pr_number})
 
     return app
 
