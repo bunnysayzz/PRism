@@ -221,7 +221,8 @@ def test_sentry_initialized_with_dsn(monkeypatch: pytest.MonkeyPatch) -> None:
     dsn = "https://user@example.ingest.sentry.io/123"
     assert main_module._init_sentry(_settings_with_dsn(dsn)) is True
     assert calls["dsn"] == dsn
-    assert calls["send_default_pii"] is False
+    # sentry-sdk 2.x removed send_default_pii; PII is off by default.
+    assert "send_default_pii" not in calls
     assert calls["traces_sample_rate"] == 0.0
 
 

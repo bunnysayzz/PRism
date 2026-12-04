@@ -122,6 +122,7 @@ def test_readyz_ready_stub_backend(
     key.write_text("fake-pem")
     settings = _settings(github_private_key_path=str(key))
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+
     # The fake PEM cannot sign a real App JWT; the GitHub App check gets its
     # own tests (test_reliability.py) with a mocked JWT + HTTP client.
     async def _mock_github_app(settings: Settings) -> dict[str, Any]:

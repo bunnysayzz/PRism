@@ -139,7 +139,8 @@ def _init_sentry(settings: Settings) -> bool:
     except ImportError:
         log.warning("sentry_sdk_not_installed", detail="sentry-sdk is not installed")
         return False
-    sentry_sdk.init(dsn=str(dsn).strip(), send_default_pii=False, traces_sample_rate=0.0)
+    # sentry-sdk 2.x removed send_default_pii; PII is not sent by default.
+    sentry_sdk.init(dsn=str(dsn).strip(), traces_sample_rate=0.0)
     log.info("sentry_initialized")
     return True
 
