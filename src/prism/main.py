@@ -33,7 +33,7 @@ from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from prism.config import Settings, get_settings
-from prism.github.auth import get_installation_token
+from prism.github.auth import create_app_jwt, get_installation_token
 from prism.github.client import GitHubAPIError, GitHubClient
 from prism.github.commands import handle_fix_command
 from prism.github.webhooks import (
@@ -267,12 +267,90 @@ async def _check_redis(redis_url: str) -> dict[str, Any]:
         return {"ok": False, "probed": True, "detail": f"ping failed: {type(exc).__name__}"}
 
 
+async def _check_github_app(settings: Settings) -> dict[str, Any]:
+    """Prove the GitHub App credentials actually work, not just that they exist.
+
+    /readyz used to check only that GITHUB_APP_ID / GITHUB_WEBHOOK_SECRET /
+    the private key were non-empty. A wrong private key (key from another app,
+    literal "\\n" instead of newlines, truncated PEM) passes that check, then
+    every installation-token mint fails with 401 and no review ever posts.
+    This check mints a real App JWT and calls GET /app: 200 proves the App ID
+    and private key match. Any failure reports only the error type and the
+    HTTP status, never key material.
+    """
+    if settings.github_app_id <= 0:
+        return {"ok": False, "probed": False, "detail": "GITHUB_APP_ID is not set"}
+    if not settings.github_private_key_path and not settings.github_private_key_pem.strip():
+        return {"ok": False, "probed": False, "detail": "GITHUB_PRIVATE_KEY is not set"}
+    try:
+        app_jwt = create_app_jwt(settings)
+    except Exception as exc:  # bad key format, unreadable file, etc.
+        return {
+            "ok": False,
+            "probed": False,
+            "detail": f"could not sign App JWT: {type(exc).__name__}",
+        }
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(
+                "https://api.github.com/app",
+                headers={
+                    "Authorization": f"Bearer {app_jwt}",
+                    "Accept": "application/vnd.github+json",
+                },
+            )
+        if resp.status_code == 200:
+            try:
+                slug = resp.json().get("slug") or ""
+            except Exception:
+                slug = ""
+            return {
+                "ok": True,
+                "probed": True,
+                "detail": f"GET /app -> 200 (app slug: {slug})",
+            }
+        return {
+            "ok": False,
+            "probed": True,
+            "detail": f"GET /app -> {resp.status_code}",
+        }
+    except Exception as exc:  # network errors only; never includes secrets
+        return {
+            "ok": False,
+            "probed": True,
+            "detail": f"probe failed: {type(exc).__name__}",
+        }
+
+
+# ---------------------------------------------------------------------------
+# Webhook delivery stats (in-memory counters, counts only, no payloads)
+# ---------------------------------------------------------------------------
+
+#: Outcome counters for POST /webhooks/github. Same caveat as the analytics
+#: store: in-memory, resets on cold start, not shared across instances.
+#: Even so, a live counter answers the question "is GitHub even sending us
+#: events?" in one request: all zeros means nothing arrives (wrong webhook
+#: URL in the App settings), bad_signature climbing means the webhook
+#: secret mismatches, failed climbing means token mint / review failures.
+_WEBHOOK_STATS: dict[str, int] = {}
+
+
+def _bump_webhook_stat(key: str) -> None:
+    _WEBHOOK_STATS[key] = _WEBHOOK_STATS.get(key, 0) + 1
+
+
 # ---------------------------------------------------------------------------
 # Webhook error classification
 # ---------------------------------------------------------------------------
 
-#: GitHub API statuses a retry can never fix.
-_PERMANENT_GITHUB_STATUSES = frozenset({401, 403, 404, 422})
+#: GitHub API statuses a retry can never fix. NOTE: 401/403 are deliberately
+#: NOT here. An auth failure (wrong private key, wrong App ID, suspended app)
+#: used to return 200, so GitHub marked the delivery successful and the
+#: review was silently lost forever with no trace anywhere. A 401/403 now
+#: returns 500 so it shows up as a failed delivery in GitHub's Recent
+#: Deliveries and gets redelivered. Retrying a bad key is harmless, and
+#: hiding it cost us every review on every PR.
+_PERMANENT_GITHUB_STATUSES = frozenset({404, 422})
 
 #: Vercel's maxDuration is 60s; cap the inline review so the timeout lands on
 #: our side as asyncio.TimeoutError (-> 500 -> GitHub redelivers) instead of
@@ -284,8 +362,10 @@ def _webhook_error_status(exc: Exception) -> int:
     """Map an inline-review failure to the webhook HTTP status.
 
     500 -> GitHub redelivers (transient: backend failures, rate limits, 5xx,
-    transport errors, timeouts, and anything unclassified). 200 -> absorbed
-    (permanent GitHub errors like 401/403/404/422 that a retry can't fix).
+    transport errors, timeouts, GitHub auth failures (401/403: a wrong key or
+    suspended app must show up as a failed delivery, never be absorbed),
+    and anything unclassified). 200 -> absorbed (permanent GitHub errors
+    like 404/422 that a retry can't fix, e.g. the PR was deleted).
     A wasted retry is safer than a lost review: dedup makes retries idempotent.
     """
     if isinstance(exc, asyncio.TimeoutError):
@@ -381,6 +461,7 @@ def create_app() -> FastAPI:
         settings = get_settings()
         checks: dict[str, Any] = {
             "settings": _check_settings(settings),
+            "github_app": await _check_github_app(settings),
             "backend": await _check_backend(settings),
         }
         if settings.redis_url:
@@ -399,6 +480,23 @@ def create_app() -> FastAPI:
         no secrets, no code. The store is in-memory and ephemeral."""
         return JSONResponse(get_repo_stats(owner, repo))
 
+    @app.get("/webhooks/stats")
+    async def webhook_stats() -> JSONResponse:
+        """Webhook delivery counters (counts only, no payloads, no secrets).
+
+        Tells an operator in one request whether events arrive at all and
+        where they die: received 0 means GitHub never sends (wrong webhook
+        URL in the App settings); bad_signature climbing means the webhook
+        secret mismatches; failed climbing means token mint / review errors.
+        In-memory like the analytics store: resets on cold start.
+        """
+        return JSONResponse(
+            {
+                "stats": dict(_WEBHOOK_STATS),
+                "note": "in-memory counters; reset on cold start; counts only",
+            }
+        )
+
     @app.post("/webhooks/github")
     async def github_webhook(
         request: Request,
@@ -409,6 +507,7 @@ def create_app() -> FastAPI:
         settings = get_settings()
         body = await request.body()
         client_host = request.client.host if request.client else "unknown"
+        _bump_webhook_stat("received")
 
         # Rate limit BEFORE signature verification (cheap DoS shield). The key
         # is per-installation so one noisy repo can't starve the others.
@@ -418,6 +517,7 @@ def create_app() -> FastAPI:
             preview = {}
         retry_after = _check_rate_limit(_rate_limit_key(preview, request), settings)
         if retry_after > 0:
+            _bump_webhook_stat("rate_limited")
             log.warning("webhook_rate_limited", client=client_host)
             return JSONResponse(
                 {"error": "rate limit exceeded"},
@@ -427,6 +527,7 @@ def create_app() -> FastAPI:
 
         # Signature failure logs context only - never the secret or the digest.
         if not verify_signature(settings.github_webhook_secret, body, x_hub_signature_256):
+            _bump_webhook_stat("bad_signature")
             log.warning(
                 "webhook_bad_signature",
                 gh_event=x_github_event or "unknown",
@@ -437,6 +538,7 @@ def create_app() -> FastAPI:
         try:
             payload: dict[str, Any] = json.loads(body)
         except json.JSONDecodeError:
+            _bump_webhook_stat("failed")
             return JSONResponse({"error": "invalid JSON"}, status_code=400)
 
         job = parse_event(
@@ -449,7 +551,9 @@ def create_app() -> FastAPI:
                 payload,
             )
             if cmd is not None:
+                _bump_webhook_stat("fix_command")
                 return await _handle_fix_command_request(settings, cmd)
+            _bump_webhook_stat("ignored")
             return JSONResponse({"status": "ignored"})
 
         log.info(
@@ -460,6 +564,7 @@ def create_app() -> FastAPI:
         )
         if settings.redis_url:
             await _enqueue_redis(settings.redis_url, job)
+            _bump_webhook_stat("enqueued")
             return JSONResponse({"status": "enqueued"})
         # No Redis (e.g. Vercel serverless): await the review inline.
         # Starlette BackgroundTasks are not reliable on serverless - the
@@ -477,6 +582,7 @@ def create_app() -> FastAPI:
             # redelivers; permanent -> 200 with the failure as JSON.
             # Error bodies never include secrets: type + short message only.
             status_code = _webhook_error_status(exc)
+            _bump_webhook_stat("failed")
             log.error(
                 "inline_review_failed",
                 repo=f"{job.owner}/{job.repo}",
@@ -493,6 +599,7 @@ def create_app() -> FastAPI:
                 },
                 status_code=status_code,
             )
+        _bump_webhook_stat("reviewed")
         return JSONResponse({"status": "reviewed", "result": result})
 
     return app

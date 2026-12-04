@@ -112,7 +112,21 @@ def test_github_api_error_422_returns_200(monkeypatch: pytest.MonkeyPatch) -> No
     assert resp.json()["status"] == "error"
 
 
-@pytest.mark.parametrize("status", [401, 403, 404])
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_github_errors_return_500(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    """401/403 from GitHub must NOT be absorbed as 200.
+
+    A token-mint failure (wrong private key, wrong App ID, suspended app)
+    used to return 200, so GitHub marked the delivery successful and the
+    review was silently lost with no trace anywhere. 500 makes it a failed
+    delivery in GitHub's Recent Deliveries and gets it redelivered.
+    """
+    client = _client_with_review_error(monkeypatch, GitHubAPIError("nope", status=status))
+    resp = _post_webhook(client)
+    assert resp.status_code == 500
+
+
+@pytest.mark.parametrize("status", [404])
 def test_permanent_github_errors_return_200(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
     client = _client_with_review_error(monkeypatch, GitHubAPIError("nope", status=status))
     resp = _post_webhook(client)
@@ -267,6 +281,9 @@ class _FakeResponse:
     def __init__(self, status_code: int) -> None:
         self.status_code = status_code
 
+    def json(self) -> dict[str, Any]:
+        return {"slug": "prism-reviews-bot"}
+
 
 class _FakeAsyncClient:
     """Minimal stand-in for httpx.AsyncClient recording its calls."""
@@ -359,5 +376,65 @@ def test_api_probe_no_providers(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_api_probe_invalid_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PRISM_PROVIDERS", "not-json")
     result = asyncio.run(main_module._check_backend(_settings(review_backend="api")))
+    assert result["ok"] is False
+    assert result["probed"] is False
+
+
+# ---------------------------------------------------------------------------
+# Item 12: /readyz GitHub App credential check
+#
+# /readyz used to check only that the App ID / webhook secret / private key
+# were non-empty. A wrong private key passes that check, then every token
+# mint fails with 401 and no review ever posts. The new check mints a real
+# App JWT and calls GET /app, which proves the App ID and key match.
+# ---------------------------------------------------------------------------
+
+
+def _github_app_check(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> dict[str, Any]:
+    monkeypatch.setattr(main_module, "create_app_jwt", lambda s: "fake-jwt")
+    monkeypatch.setattr(main_module.httpx, "AsyncClient", _FakeAsyncClient)
+    _FakeAsyncClient.last_url = ""
+    _FakeAsyncClient.last_headers = {}
+    _FakeAsyncClient.status_code = 200
+    _FakeAsyncClient.failure = None
+    settings = _settings(github_private_key_pem="fake-pem", **overrides)
+    return asyncio.run(main_module._check_github_app(settings))
+
+
+def test_github_app_check_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _github_app_check(monkeypatch)
+    assert result["ok"] is True
+    assert result["probed"] is True
+    assert _FakeAsyncClient.last_url == "https://api.github.com/app"
+    assert _FakeAsyncClient.last_headers.get("Authorization") == "Bearer fake-jwt"
+    assert "fake-pem" not in json.dumps(result)
+
+
+def test_github_app_check_bad_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main_module, "create_app_jwt", lambda s: "fake-jwt")
+    monkeypatch.setattr(main_module.httpx, "AsyncClient", _FakeAsyncClient)
+    _FakeAsyncClient.status_code = 401
+    _FakeAsyncClient.failure = None
+    settings = _settings(github_private_key_pem="fake-pem")
+    result = asyncio.run(main_module._check_github_app(settings))
+    assert result["ok"] is False
+    assert result["probed"] is True
+    assert "401" in result["detail"]
+
+
+def test_github_app_check_jwt_signing_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _bad_jwt(settings: Settings) -> str:
+        raise RuntimeError("bad key format")
+
+    monkeypatch.setattr(main_module, "create_app_jwt", _bad_jwt)
+    settings = _settings(github_private_key_pem="not-a-real-pem")
+    result = asyncio.run(main_module._check_github_app(settings))
+    assert result["ok"] is False
+    assert result["probed"] is False
+    assert "RuntimeError" in result["detail"]
+
+
+def test_github_app_check_not_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = asyncio.run(main_module._check_github_app(_settings(github_app_id=0)))
     assert result["ok"] is False
     assert result["probed"] is False

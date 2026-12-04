@@ -122,6 +122,12 @@ def test_readyz_ready_stub_backend(
     key.write_text("fake-pem")
     settings = _settings(github_private_key_path=str(key))
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    # The fake PEM cannot sign a real App JWT; the GitHub App check gets its
+    # own tests (test_reliability.py) with a mocked JWT + HTTP client.
+    async def _mock_github_app(settings: Settings) -> dict[str, Any]:
+        return {"ok": True, "probed": True, "detail": "mocked"}
+
+    monkeypatch.setattr(main_module, "_check_github_app", _mock_github_app)
 
     resp = client.get("/readyz")
     assert resp.status_code == 200
@@ -300,3 +306,35 @@ def test_new_settings_defaults_safe() -> None:
     assert settings.mlflow_tracking_uri is None
     assert settings.structured_output_max_retries == 2
     assert settings.eval_min_f1 == 0.70
+
+
+# ---------------------------------------------------------------------------
+# /webhooks/stats
+# ---------------------------------------------------------------------------
+
+
+def test_webhook_stats_counts_outcomes(client: TestClient) -> None:
+    main_module._WEBHOOK_STATS.clear()
+    # Bad signature -> bad_signature.
+    resp = client.post("/webhooks/github", content=BODY, headers=_headers(BODY, "wrong"))
+    assert resp.status_code == 401
+    # Ignored event (closed PR) -> ignored.
+    closed = json.dumps(
+        {
+            "action": "closed",
+            "installation": {"id": 424242},
+            "repository": {"name": "myrepo", "owner": {"login": "myorg"}},
+            "pull_request": {"number": 7},
+        }
+    ).encode()
+    resp = client.post("/webhooks/github", content=closed, headers=_headers(closed))
+    assert resp.json() == {"status": "ignored"}
+    # Valid opened PR -> reviewed (review_pr is stubbed in the fixture).
+    resp = client.post("/webhooks/github", content=BODY, headers=_headers(BODY))
+    assert resp.json() == {"status": "reviewed", "result": {"status": "ok"}}
+
+    stats = client.get("/webhooks/stats").json()["stats"]
+    assert stats["received"] == 3
+    assert stats["bad_signature"] == 1
+    assert stats["ignored"] == 1
+    assert stats["reviewed"] == 1
