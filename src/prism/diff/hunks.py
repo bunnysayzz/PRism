@@ -60,10 +60,9 @@ def parse_hunks(patch: str | None) -> list[Hunk]:
             new_start = int(m.group(3))
             new_count = int(m.group(4)) if m.group(4) is not None else 1
             meta = (old_start, old_count, new_start, new_count)
-        elif header is not None:
+        elif header is not None and not raw_line.startswith("\\"):
             # "\ No newline at end of file" markers are not diff content.
-            if not raw_line.startswith("\\"):
-                current.append(raw_line)
+            current.append(raw_line)
     flush()
     return hunks
 
