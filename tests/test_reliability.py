@@ -1,4 +1,4 @@
-"""Reliability + observability tests: webhook error classification, inline-review
+"""Reliability + observability tests: webhook error classification, background-review
 timeout, Sentry gating, and the /readyz provider probe."""
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ def _settings(**overrides: Any) -> Settings:
         "github_app_id": 123456,
         "github_webhook_secret": SECRET,
         "github_private_key_path": "",
-        "redis_url": None,  # inline mode: review awaited in the request
+        "redis_url": None,  # no Redis: review runs as a background task
         "review_backend": "stub",
         "rate_limit_webhook_per_min": 30,
     }
@@ -75,7 +75,13 @@ def _settings_with_dsn(dsn: str) -> Settings:
 def _client_with_review_error(
     monkeypatch: pytest.MonkeyPatch, error: Exception | None
 ) -> TestClient:
-    """TestClient whose review_pr raises `error` (None = succeeds)."""
+    """TestClient whose review_pr raises `error` (None = succeeds).
+
+    The webhook now acks first and runs the review as a background task,
+    so the failure shows up in /webhooks/stats, not in the response.
+    TestClient awaits background tasks, so the counters are updated by
+    the time the client call returns.
+    """
     settings = _settings()
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
 
@@ -86,6 +92,7 @@ def _client_with_review_error(
 
     monkeypatch.setattr(main_module, "review_pr", _fake_review_pr)
     main_module._buckets.clear()
+    main_module._WEBHOOK_STATS.clear()
     return TestClient(main_module.create_app())
 
 
@@ -93,85 +100,106 @@ def _post_webhook(client: TestClient) -> Any:
     return client.post("/webhooks/github", content=BODY, headers=_headers(BODY))
 
 
+def _failed_count() -> int:
+    return main_module._WEBHOOK_STATS.get("failed", 0)
+
+
 # ---------------------------------------------------------------------------
 # Item 1: webhook error classification
+#
+# The response is always 200 {"status": "accepted"} now: GitHub gives a
+# delivery 10 seconds and never retries a failed one, so the review runs
+# after the ack. Classification surfaces in the stats counters instead.
 # ---------------------------------------------------------------------------
 
 
-def test_transient_backend_error_returns_500(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_transient_backend_error_counts_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _client_with_review_error(monkeypatch, BackendError("provider blew up"))
     resp = _post_webhook(client)
-    assert resp.status_code == 500
-    assert resp.json()["error_type"] == "BackendError"
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "accepted", "pr": 7}
+    assert _failed_count() == 1
 
 
-def test_github_api_error_422_returns_200(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_github_api_error_422_not_counted_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _client_with_review_error(monkeypatch, GitHubAPIError("unprocessable", status=422))
     resp = _post_webhook(client)
     assert resp.status_code == 200
-    assert resp.json()["status"] == "error"
+    assert resp.json() == {"status": "accepted", "pr": 7}
+    assert _failed_count() == 0
 
 
 @pytest.mark.parametrize("status", [401, 403])
-def test_auth_github_errors_return_500(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
-    """401/403 from GitHub must NOT be absorbed as 200.
+def test_auth_github_errors_count_failed(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    """401/403 from GitHub must NOT be absorbed silently.
 
     A token-mint failure (wrong private key, wrong App ID, suspended app)
     used to return 200, so GitHub marked the delivery successful and the
-    review was silently lost with no trace anywhere. 500 makes it a failed
-    delivery in GitHub's Recent Deliveries and gets it redelivered.
+    review was silently lost with no trace anywhere. It now bumps the
+    failed counter and logs the error type, so it shows up in
+    /webhooks/stats.
     """
     client = _client_with_review_error(monkeypatch, GitHubAPIError("nope", status=status))
     resp = _post_webhook(client)
-    assert resp.status_code == 500
+    assert resp.status_code == 200
+    assert _failed_count() == 1
 
 
 @pytest.mark.parametrize("status", [404])
-def test_permanent_github_errors_return_200(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+def test_permanent_github_errors_not_counted_failed(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
     client = _client_with_review_error(monkeypatch, GitHubAPIError("nope", status=status))
     resp = _post_webhook(client)
     assert resp.status_code == 200
+    assert _failed_count() == 0
 
 
 @pytest.mark.parametrize("status", [None, 429, 500, 502, 503])
-def test_transient_github_errors_return_500(
+def test_transient_github_errors_count_failed(
     monkeypatch: pytest.MonkeyPatch, status: int | None
 ) -> None:
     client = _client_with_review_error(monkeypatch, GitHubAPIError("retry me", status=status))
     resp = _post_webhook(client)
-    assert resp.status_code == 500
+    assert resp.status_code == 200
+    assert _failed_count() == 1
 
 
-def test_timeout_error_returns_500(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_timeout_error_counts_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _client_with_review_error(monkeypatch, TimeoutError())
     resp = _post_webhook(client)
-    assert resp.status_code == 500
-    assert resp.json()["error_type"] == "TimeoutError"
+    assert resp.status_code == 200
+    assert _failed_count() == 1
 
 
-def test_unclassified_error_returns_500(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unclassified_error_counts_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _client_with_review_error(monkeypatch, ValueError("something weird"))
     resp = _post_webhook(client)
-    assert resp.status_code == 500
+    assert resp.status_code == 200
+    assert _failed_count() == 1
 
 
 def test_classify_keeps_structured_log_line(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
     setup_logging(force=True)
     client = _client_with_review_error(monkeypatch, BackendError("provider blew up"))
     resp = _post_webhook(client)
-    assert resp.status_code == 500
+    assert resp.status_code == 200
     out = capsys.readouterr().out
     assert "inline_review_failed" in out
     assert "BackendError" in out
 
 
 # ---------------------------------------------------------------------------
-# Item 2: inline review bounded by asyncio.wait_for
+# Item 2: background review bounded by asyncio.wait_for
 # ---------------------------------------------------------------------------
 
 
-def test_inline_review_timeout_returns_500(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A review_pr that sleeps must trip the wait_for timeout (-> 500)."""
+def test_background_review_timeout_counts_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A review_pr that sleeps must trip the wait_for timeout in the task.
+
+    The response is still 200 accepted: GitHub already got its ack. The
+    timeout shows up in the failed counter instead.
+    """
     settings = _settings()
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
 
@@ -181,6 +209,7 @@ def test_inline_review_timeout_returns_500(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(main_module, "review_pr", _slow_review_pr)
     main_module._buckets.clear()
+    main_module._WEBHOOK_STATS.clear()
 
     real_wait_for: Callable[..., Any] = asyncio.wait_for
 
@@ -191,8 +220,9 @@ def test_inline_review_timeout_returns_500(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(asyncio, "wait_for", _fast_wait_for)
     client = TestClient(main_module.create_app())
     resp = _post_webhook(client)
-    assert resp.status_code == 500
-    assert resp.json()["error_type"] == "TimeoutError"
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "accepted", "pr": 7}
+    assert _failed_count() == 1
 
 
 def test_inline_review_timeout_is_fifty_seconds() -> None:

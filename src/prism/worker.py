@@ -35,7 +35,16 @@ async def review_pr(
     owner: str,
     repo: str,
     pr_number: int,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
+    """Review one PR and post the review.
+
+    deadline: optional time.monotonic() budget end (set by the webhook
+    background task on serverless, where Vercel caps the run at 60s).
+    The engine skips optional model calls (PR summary, verifier second
+    passes) once the deadline is near, so a slow review still posts
+    partial results. None (arq worker, no wall clock cap) means no skips.
+    """
     settings = get_settings()
     setup_logging(settings.log_level)
     cfg = load_repo_config()
@@ -60,6 +69,8 @@ async def review_pr(
         engine_kwargs: dict[str, Any] = {}
         if "ticket_context" in inspect.signature(review_pull_request).parameters:
             engine_kwargs["ticket_context"] = ticket_context
+        if deadline is not None and "deadline" in inspect.signature(review_pull_request).parameters:
+            engine_kwargs["deadline"] = deadline
         result = await review_pull_request(
             settings, cfg, client, owner, repo, pr_number, **engine_kwargs
         )

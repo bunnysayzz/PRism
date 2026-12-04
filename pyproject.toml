@@ -20,6 +20,12 @@ dependencies = [
     "redis>=5.0",
     "sentry-sdk>=2.0",
     "structlog>=24.1",
+    # FastAPI 0.165.1 calls opentelemetry._logs.get_logger positionally
+    # (name, version, logger_provider); opentelemetry-api 1.46.0 made
+    # every arg after name keyword-only, so every request through the
+    # telemetry middleware dies with TypeError. Cap until FastAPI fixes
+    # the call, then drop this line.
+    "opentelemetry-api>=1.44,<1.46",
 ]
 
 [project.optional-dependencies]

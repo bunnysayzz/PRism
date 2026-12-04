@@ -174,8 +174,8 @@ def test_rate_limit_allows_under_limit(client: TestClient) -> None:
     for _ in range(3):
         resp = client.post("/webhooks/github", content=BODY, headers=_headers(BODY))
         assert resp.status_code == 200
-        # No Redis in the fixture: the review runs inline (serverless mode).
-        assert resp.json() == {"status": "reviewed", "result": {"status": "ok"}}
+        # No Redis in the fixture: the review runs as a background task.
+        assert resp.json() == {"status": "accepted", "pr": 7}
 
 
 def test_rate_limit_blocks_over_limit(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -330,9 +330,11 @@ def test_webhook_stats_counts_outcomes(client: TestClient) -> None:
     ).encode()
     resp = client.post("/webhooks/github", content=closed, headers=_headers(closed))
     assert resp.json() == {"status": "ignored"}
-    # Valid opened PR -> reviewed (review_pr is stubbed in the fixture).
+    # Valid opened PR -> accepted immediately; the review runs in the
+    # background and bumps "reviewed" (TestClient awaits background tasks,
+    # so the counter is already updated here).
     resp = client.post("/webhooks/github", content=BODY, headers=_headers(BODY))
-    assert resp.json() == {"status": "reviewed", "result": {"status": "ok"}}
+    assert resp.json() == {"status": "accepted", "pr": 7}
 
     stats = client.get("/webhooks/stats").json()["stats"]
     assert stats["received"] == 3

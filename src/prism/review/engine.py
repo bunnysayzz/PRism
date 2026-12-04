@@ -32,6 +32,7 @@ import asyncio
 import fnmatch
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -161,6 +162,16 @@ def _strip_fences(text: str) -> str:
     return t
 
 
+def _deadline_near(deadline: float | None, margin_s: float) -> bool:
+    """True when a time.monotonic() deadline is within margin_s (or past).
+
+    None means no budget was set (arq worker), so never near.
+    """
+    if deadline is None:
+        return False
+    return time.monotonic() > deadline - margin_s
+
+
 async def apply_confidence_gate(
     findings: list[Finding],
     verifier: ReviewBackend,
@@ -168,6 +179,7 @@ async def apply_confidence_gate(
     auto_post: float,
     verify_threshold: float,
     call_site_fetcher: Callable[[Finding], Awaitable[str]] | None = None,
+    deadline: float | None = None,
 ) -> list[Finding]:
     """
     Route each finding through the confidence gate.
@@ -181,6 +193,11 @@ async def apply_confidence_gate(
 
     call_site_fetcher: optional async hook returning known call sites for a
     finding; fed to the verifier as extra context. Never breaks verification.
+
+    deadline: optional time.monotonic() budget end. When less than 10s
+    remains, the verify band is skipped outright (those findings are
+    unproven, so dropping them is the safe fail-closed choice) instead
+    of spending model calls the run no longer has time for.
     """
     kept: list[tuple[int, Finding]] = []
     to_verify: list[tuple[int, Finding]] = []
@@ -196,6 +213,14 @@ async def apply_confidence_gate(
                 line=finding.line,
                 confidence=finding.confidence,
             )
+
+    if to_verify and _deadline_near(deadline, margin_s=10.0):
+        log.warning(
+            "confidence_gate_skipped_deadline",
+            verify_band=len(to_verify),
+            remaining_s=round(deadline - time.monotonic(), 1),  # type: ignore[operator]
+        )
+        to_verify = []
 
     async def _verify_one(finding: Finding) -> Finding | None:
         context = hunk_contexts.get(finding.path, "")
@@ -636,8 +661,16 @@ async def review_pull_request(
     pr_number: int,
     deps: EngineDeps | None = None,
     ticket_context: str | None = None,
+    deadline: float | None = None,
 ) -> ReviewResult:
-    """Run the full review pipeline for one PR. Never raises on reviewable PRs."""
+    """Run the full review pipeline for one PR. Never raises on reviewable PRs.
+
+    deadline: optional time.monotonic() budget end (set by the webhook
+    background task on serverless). Optional model calls (verifier second
+    passes, PR summary) are skipped once the deadline is near, so a slow
+    review still posts partial results instead of dying at the cap with
+    nothing. None means no skips.
+    """
     deps = deps or EngineDeps()
     primary = deps.primary or build_backend(settings)
     verifier = deps.verifier or build_backend(settings, for_verification=True)
@@ -757,15 +790,24 @@ async def review_pull_request(
         auto_post,
         verify_threshold,
         call_site_fetcher=_call_site_fetcher,
+        deadline=deadline,
     )
 
     # Terse PR walkthrough (polish only): needs at least one successfully
     # reviewed file; a fully failed run is catastrophic, not summarizable.
+    # Skipped when the deadline is near: the summary is one more model
+    # call, and posting the findings matters more than the walkthrough.
     file_summaries = [
         f"{p.changed.filename}: {(p.changed.patch or '')[:400]}"
         for p in plans
         if p.changed.filename not in failed_paths
     ]
+    if file_summaries and _deadline_near(deadline, margin_s=8.0):
+        log.warning(
+            "pr_summary_skipped_deadline",
+            remaining_s=round(deadline - time.monotonic(), 1),  # type: ignore[operator]
+        )
+        file_summaries = []
     pr_summary = (
         await generate_pr_summary(primary, file_summaries, ticket_context=ticket_context)
         if file_summaries
