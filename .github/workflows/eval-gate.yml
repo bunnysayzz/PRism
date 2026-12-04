@@ -56,6 +56,8 @@ jobs:
         id: eval
         run: |
           set -o pipefail
+          # tee opens its output before the harness creates the report dir.
+          mkdir -p eval-report
           GOLDEN=eval/golden.example.jsonl
           if [ -f eval/golden.jsonl ]; then GOLDEN=eval/golden.jsonl; fi
           echo "golden set: $GOLDEN"
