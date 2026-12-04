@@ -314,7 +314,7 @@ async def post_review(
         repo=f"{owner}/{repo}",
         pr=pr_number,
         findings=len(findings),
-        event=event,
+        review_event=event,
     )
     result: dict[str, Any] = await client.post(
         f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews", json=payload
