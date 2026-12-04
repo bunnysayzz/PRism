@@ -237,3 +237,103 @@ async def test_confidence_gate_verifies_without_deadline() -> None:
     kept = await apply_confidence_gate(findings, verifier, {"a.py": "ctx"}, 0.9, 0.7)
     assert verifier.calls == 1
     assert [f.title for f in kept] == ["Auto", "Borderline"]
+
+
+# ---------------------------------------------------------------------------
+# Regression: structlog `event=` collision in post_review
+#
+# reviews.py logged log.info("posting_review", ..., event=event). In
+# structlog the first positional arg IS the `event` parameter, so the
+# kwarg collided and every review died with
+# "meth() got multiple values for argument 'event'" right before posting.
+# Closed deliveries never reached that line, which is why only
+# opened/synchronize failed. This test drives the real review_pr through
+# the webhook with everything external faked and asserts the review is
+# actually posted.
+# ---------------------------------------------------------------------------
+
+
+class _FakeGHClient:
+    """GitHub client double that records review/label posts."""
+
+    def __init__(self) -> None:
+        self.posts: list[dict[str, Any]] = []
+
+    async def __aenter__(self) -> _FakeGHClient:
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+    async def get(self, url: str) -> dict[str, Any]:
+        if "/pulls/" in url:
+            return {"base": {"sha": "base-sha"}, "head": {"sha": "head-sha-abc"}}
+        return {}
+
+    async def paginate(self, url: str) -> list[dict[str, Any]]:
+        return []
+
+    async def post(self, url: str, json: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.posts.append({"url": url, "json": json or {}})
+        return {"id": 1}
+
+
+def test_opened_pr_webhook_posts_review_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opened PR -> 200 ack -> background review posts a real review.
+
+    Before the fix the background task died with TypeError, stats showed
+    failed=1 and no review was ever posted.
+    """
+    import prism.worker as worker_mod
+    from prism.review.schemas import ReviewResult
+
+    settings = _settings()
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(worker_mod, "setup_logging", lambda level: None)
+    monkeypatch.setattr(
+        worker_mod,
+        "load_repo_config",
+        lambda: RepoConfig(
+            {
+                "repos_allowlist": [],
+                "severity_threshold": "low",
+                "ignore_globs": [],
+                "instructions": "",
+                "path_instructions": {},
+                "confidence_auto_post": 0.9,
+                "confidence_verify": 0.7,
+            }
+        ),
+    )
+
+    async def _fake_token(settings: Any, iid: int) -> str:
+        return "tok"
+
+    monkeypatch.setattr(worker_mod, "get_installation_token", _fake_token)
+    gh_client = _FakeGHClient()
+    monkeypatch.setattr(worker_mod, "GitHubClient", lambda *a, **k: gh_client)
+
+    async def _fake_repo_cfg(client: Any, o: str, r: str) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(worker_mod, "fetch_repo_file_config", _fake_repo_cfg)
+
+    async def _fake_engine(*args: Any, **kwargs: Any) -> ReviewResult:
+        return ReviewResult(findings=[], skipped_files=[], model="stub", pr_summary="ok")
+
+    monkeypatch.setattr(worker_mod, "review_pull_request", _fake_engine)
+    main_module._buckets.clear()
+    main_module._WEBHOOK_STATS.clear()
+
+    client = TestClient(main_module.create_app())
+    resp = client.post("/webhooks/github", content=BODY, headers=_headers(BODY))
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "accepted", "pr": 7}
+    assert main_module._WEBHOOK_STATS.get("reviewed") == 1
+    assert main_module._WEBHOOK_STATS.get("failed", 0) == 0
+    review_posts = [p for p in gh_client.posts if p["url"].endswith("/pulls/7/reviews")]
+    assert len(review_posts) == 1
+    assert review_posts[0]["json"]["event"] == "APPROVE"
