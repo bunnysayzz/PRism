@@ -8,6 +8,10 @@ FastAPI app: GitHub webhook receiver.
 - GET /healthz - liveness check (always 200 when the process is up).
 - GET /readyz - readiness check: settings validity, backend probe, Redis ping.
   Returns 503 with per-check details when not ready.
+- GET /readyz/live - opt-in deep probe: runs one tiny chat completion
+  through the configured provider chain. Plain /readyz stays cheap and
+  never spends LLM allowance; call this only when you want proof that
+  a real chat completion works, not just that the models list answers.
 
 Every response carries an ``X-Request-ID`` header (client-supplied value is
 echoed, otherwise a generated one); it is also bound into the structlog
@@ -523,6 +527,39 @@ def create_app() -> FastAPI:
             {"status": "ready" if ready else "not_ready", "checks": checks},
             status_code=200 if ready else 503,
         )
+
+    @app.get("/readyz/live")
+    async def readyz_live() -> JSONResponse:
+        """Deep probe: one tiny chat completion via the provider chain.
+
+        Plain /readyz only GETs the first provider's /v1/models list, a
+        static answer that says nothing about whether a completion works,
+        so it reported ready while every review failed with 502s. This
+        endpoint runs probe_backend() (one short prompt, 20s cap) and
+        reports the real result. Opt-in and separate on purpose: every
+        call spends a little LLM allowance, so monitoring must not hit it
+        the way it hits /readyz. Never includes secrets: the error is the
+        probe's truncated error text only.
+        """
+        # Lazy import: model_router pulls in the backend chain; main.py
+        # already imports worker, which pulls in the engine.
+        from prism.review.model_router import ModelRouter, probe_backend
+
+        settings = get_settings()
+        backend = ModelRouter(settings).primary()
+        try:
+            result = await probe_backend(backend, timeout_s=20.0)
+        finally:
+            await backend.aclose()
+        body: dict[str, Any] = {
+            "status": "ready" if result.ok else "not_ready",
+            "probe": "chat",
+            "backend": result.backend,
+            "latency_s": result.latency_s,
+        }
+        if result.error:
+            body["error"] = result.error
+        return JSONResponse(body, status_code=200 if result.ok else 503)
 
     @app.get("/analytics/{owner}/{repo}")
     async def analytics(owner: str, repo: str) -> JSONResponse:

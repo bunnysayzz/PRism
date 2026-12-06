@@ -216,3 +216,75 @@ def test_base_url_v1_normalized_once():
     for base in ("https://example.com", "https://example.com/v1", "https://example.com/v1/"):
         b = APIBackend(base, "m", "k", timeout_s=5)
         assert b.base_url == "https://example.com", base
+
+
+# ---------------------------------------------------------------------------
+# Retry on 502/429 in _OpenAICompatibleBackend.complete
+# ---------------------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, content: str = '{"findings": []}'):
+        self.status_code = status_code
+        self.text = f"HTTP {status_code}"
+        self._content = content
+
+    def json(self):
+        return {"choices": [{"message": {"content": self._content}}], "usage": {}}
+
+
+class _FakeClient:
+    def __init__(self, statuses: list[int]):
+        self.statuses = list(statuses)
+        self.calls = 0
+
+    async def post(self, url: str, json: dict) -> _FakeResponse:
+        self.calls += 1
+        return _FakeResponse(self.statuses.pop(0))
+
+
+def _api_backend_with_fake_client(monkeypatch, statuses: list[int]):
+    """APIBackend whose HTTP client is faked; delays patched to zero."""
+    from prism.review import backends
+
+    monkeypatch.setattr(backends, "_retry_delay", lambda attempt: 0)
+    backend = backends.APIBackend("https://example.com", "m", "k", timeout_s=5)
+    fake = _FakeClient(statuses)
+    backend._client = fake  # type: ignore[assignment]
+    return backend, fake
+
+
+async def test_api_backend_retries_502_then_succeeds(monkeypatch):
+    backend, fake = _api_backend_with_fake_client(monkeypatch, [502, 502, 200])
+    text, meta = await backend.complete("sys", "user")
+    assert text == '{"findings": []}'
+    assert fake.calls == 3
+
+
+async def test_api_backend_retries_429_then_succeeds(monkeypatch):
+    backend, fake = _api_backend_with_fake_client(monkeypatch, [429, 200])
+    text, _meta = await backend.complete("sys", "user")
+    assert text == '{"findings": []}'
+    assert fake.calls == 2
+
+
+async def test_api_backend_gives_up_after_two_retries(monkeypatch):
+    backend, fake = _api_backend_with_fake_client(monkeypatch, [502, 502, 502])
+    with pytest.raises(BackendError, match="HTTP 502"):
+        await backend.complete("sys", "user")
+    assert fake.calls == 3
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 500])
+async def test_api_backend_no_retry_on_other_statuses(monkeypatch, status: int):
+    backend, fake = _api_backend_with_fake_client(monkeypatch, [status, 200])
+    with pytest.raises(BackendError, match=f"HTTP {status}"):
+        await backend.complete("sys", "user")
+    assert fake.calls == 1
+
+
+def test_retry_delay_grows_with_backoff_and_jitter():
+    from prism.review.backends import _retry_delay
+
+    assert 0.5 <= _retry_delay(0) <= 1.0
+    assert 1.0 <= _retry_delay(1) <= 1.5
