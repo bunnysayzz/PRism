@@ -14,6 +14,8 @@ robust JSON extraction (markdown fences stripped by schemas.parse_findings).
 
 from __future__ import annotations
 
+import asyncio
+import random
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Any
@@ -24,6 +26,26 @@ from prism.logging import get_logger
 from prism.review.schemas import Finding, parse_findings
 
 log = get_logger(__name__)
+
+#: Statuses worth one more attempt: transient overload (502, e.g. an
+#: upstream free tier refusing a parallel burst) and rate limiting (429).
+#: Everything else (400/401/403/404 and friends) is permanent for this
+#: request and is never retried.
+_RETRYABLE_STATUSES = frozenset({429, 502})
+
+#: Max attempts per completion, retries included (1 try + 2 retries).
+_MAX_ATTEMPTS = 3
+
+#: First retry waits ~0.5s, second ~1s, plus jitter so parallel retries
+#: from many files do not collide again. Worst case added latency is
+#: about 2.5s, far inside the per-attempt HTTP timeout.
+_RETRY_BASE_DELAY_S = 0.5
+_RETRY_JITTER_S = 0.5
+
+
+def _retry_delay(attempt: int) -> float:
+    """Exponential backoff with full jitter for retry number `attempt`."""
+    return float(_RETRY_BASE_DELAY_S * (2**attempt) + random.uniform(0, _RETRY_JITTER_S))
 
 
 class BackendError(RuntimeError):
@@ -89,17 +111,38 @@ class _OpenAICompatibleBackend(ReviewBackend):
         await self._client.aclose()
 
     async def complete(self, system_prompt: str, user_prompt: str) -> tuple[str, dict[str, Any]]:
-        """Raw completion for the OpenAI-compatible chat endpoint."""
+        """Raw completion for the OpenAI-compatible chat endpoint.
+
+        Retries 502/429 up to 2 times with exponential backoff and jitter.
+        A 502 from a free tier usually means "try again in a moment", not
+        "this request is bad", and without a retry every file in a parallel
+        burst fails at once. Other error statuses are raised at once.
+        """
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": _chat_messages(system_prompt, user_prompt),
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
         }
-        try:
-            resp = await self._client.post(f"{self.base_url}/v1/chat/completions", json=payload)
-        except (httpx.TransportError, httpx.TimeoutException) as exc:
-            raise BackendError(f"{self.name}: request failed: {exc}") from exc
+        resp: httpx.Response | None = None
+        for attempt in range(_MAX_ATTEMPTS):
+            try:
+                resp = await self._client.post(f"{self.base_url}/v1/chat/completions", json=payload)
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                raise BackendError(f"{self.name}: request failed: {exc}") from exc
+            if resp.status_code in _RETRYABLE_STATUSES and attempt < _MAX_ATTEMPTS - 1:
+                delay = _retry_delay(attempt)
+                log.warning(
+                    "backend_retry",
+                    backend=self.name,
+                    status=resp.status_code,
+                    attempt=attempt + 1,
+                    delay_s=round(delay, 2),
+                )
+                await asyncio.sleep(delay)
+                continue
+            break
+        assert resp is not None  # loop always runs at least once
         if resp.status_code >= 400:
             raise BackendError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:500]}")
         try:

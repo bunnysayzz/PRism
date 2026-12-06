@@ -166,6 +166,87 @@ def test_readyz_backend_probe_failure(client: TestClient, monkeypatch: pytest.Mo
 
 
 # ---------------------------------------------------------------------------
+# /readyz/live: opt-in deep probe (one real chat completion)
+# ---------------------------------------------------------------------------
+
+
+class _FakeLiveBackend:
+    name = "api"
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _FakeLiveRouter:
+    def __init__(self, settings: Settings) -> None:
+        pass
+
+    def primary(self) -> _FakeLiveBackend:
+        return _FakeLiveBackend()
+
+
+def _patch_live_probe(monkeypatch: pytest.MonkeyPatch, ok: bool, error: str | None = None) -> None:
+    """Point the deep probe at a fake router + fake probe result."""
+    import prism.review.model_router as router_module
+    from prism.review.model_router import ProbeResult
+
+    async def _fake_probe(backend: Any, timeout_s: float = 20.0) -> ProbeResult:
+        return ProbeResult(backend=backend.name, ok=ok, latency_s=0.1, error=error)
+
+    monkeypatch.setattr(router_module, "ModelRouter", _FakeLiveRouter)
+    monkeypatch.setattr(router_module, "probe_backend", _fake_probe)
+
+
+def test_readyz_live_ok(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_live_probe(monkeypatch, ok=True)
+    resp = client.get("/readyz/live")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "ready"
+    assert data["probe"] == "chat"
+    assert data["backend"] == "api"
+    assert "error" not in data
+
+
+def test_readyz_live_fail_reports_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_live_probe(monkeypatch, ok=False, error="HTTP 502: puter is busy")
+    resp = client.get("/readyz/live")
+    assert resp.status_code == 503
+    data = resp.json()
+    assert data["status"] == "not_ready"
+    assert data["probe"] == "chat"
+    assert "502" in data["error"]
+
+
+def test_plain_readyz_never_runs_chat_probe(
+    client: TestClient, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plain /readyz must stay cheap: a chat probe must never fire there."""
+    import prism.review.model_router as router_module
+
+    key = tmp_path / "key.pem"
+    key.write_text("fake-pem")
+    settings = _settings(github_private_key_path=str(key))
+    monkeypatch.setattr(main_module, "get_settings", lambda: settings)
+
+    async def _mock_github_app(settings: Settings) -> dict[str, Any]:
+        return {"ok": True, "probed": True, "detail": "mocked"}
+
+    monkeypatch.setattr(main_module, "_check_github_app", _mock_github_app)
+
+    async def _probe_must_not_run(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("chat probe ran on plain /readyz")
+
+    monkeypatch.setattr(router_module, "probe_backend", _probe_must_not_run)
+
+    resp = client.get("/readyz")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ready"
+
+
+# ---------------------------------------------------------------------------
 # Rate limiting
 # ---------------------------------------------------------------------------
 
